@@ -176,9 +176,10 @@ So the recommendation is **don't hardcode `--threads`**; derive it. Either:
 2. Pass `--threads` explicitly from the orchestrator to match the CPU limit, and
    document the per-destination guidance above.
 
-Discussion point: should the entrypoint auto-set `--threads` from
-`nproc`/cgroup quota when the user doesn't pass one, with a per-destination cap?
-Or keep it dumb and document it? I lean **document + sane CLI default**, no magic.
+**Resolved (see Decision 2):** auto-size — threads default to the cgroup-visible
+CPU count (container-aware in Java 21) and heap to `MaxRAMPercentage`, so the dev
+tunes throughput by sizing the container, not by passing flags. `--threads`
+stays available as a manual override; no per-destination magic in the entrypoint.
 
 ### A starting recommendation table (from the baseline run)
 
@@ -262,10 +263,17 @@ SeedStream writes JSON/CSV to `/work/out`, the pipeline uploads that dir as an
 **artifact** / pushes to object storage. Downstream jobs (or other teams) consume
 the fixtures. No broker/DB needed — file destination only, tiniest image.
 
-### Use case C — the config-lint stage (cheap, fast, run on every PR)
-`cli validate --job ...` as a pre-flight gate: fail the PR if a structure/job YAML
-is malformed *before* spending minutes generating data. Near-zero resources.
-Strong candidate for a required status check.
+### Use case C — the config-lint stage (NICE TO HAVE, not core)
+`cli validate --job ...` as a pre-flight gate that fails the PR on a malformed
+structure/job YAML. Near-zero resources (~1s JVM start + parse).
+
+**Verdict: nice to have, low priority.** In a pipeline that runs `execute`
+anyway, `validate` is largely **redundant** — `execute` already fails on bad
+config, so the few seconds saved don't justify a dedicated stage. It only earns
+its place in one narrow scenario: PRs that touch **only `config/`** (no
+generation step in that pipeline), where it gives a fast standalone signal. Worth
+a cheap recipe in the docs eventually; not worth dedicated implementation effort
+now.
 
 ---
 
@@ -402,24 +410,58 @@ GHCR. Out of scope for this draft, but easy.)
 1. **Phase 1 (MVP):** Multi-stage Dockerfile (Option A), vendor-neutral, non-root,
    `ENTRYPOINT cli`. Document the `/work` mount layout and the resource→threads
    mapping. Ship file + Kafka use cases. JDBC driver mounted at runtime.
-2. **Phase 2:** Publish to GHCR via release workflow (multi-arch). Add the
-   `validate` PR-gate recipe + a docker-compose for local CT. Convenience flavored
-   tags for common JDBC drivers.
+2. **Phase 2:** Publish to GHCR via release workflow (multi-arch). Add a
+   docker-compose for local CT. Convenience flavored tags for common JDBC
+   drivers. *(Nice-to-have: a `validate` config-lint recipe for config-only PRs —
+   low priority, see use case C.)*
 3. **Phase 3 (optimization):** Evaluate distroless base; spike a GraalVM native
    image for the `validate` fast-path. Benchmark container startup + throughput
    vs the bare-metal baseline to confirm no regression.
 
 ---
 
-## Open questions for our discussion
+## Decisions (resolved 2026-06-15)
 
-1. Container-friendly default for `structures_path` (`/work/config/structures`)?
-2. Auto-derive `--threads` from cgroup CPU quota in the entrypoint, or keep it
-   explicit + documented? (I lean explicit.)
-3. JDBC: vendor-neutral + mount, flavored tags, or both?
-4. Where should the *user-facing* version of this doc live — `docs/CONTAINER.md`
-   (ops guide) — and do we also want it linked from `README.md` and
-   `benchmarks/README.md`?
-5. Do we publish images from this repo (GHCR) or expect users to build locally?
-6. Is "seed-the-dependency-then-test" (use case A) the primary story, or is
-   "produce fixture artifacts" (use case B) what people will actually reach for?
+The original open questions, now answered — these are the constraints the
+Phase-1 implementation should follow.
+
+1. **`structures_path` default → YES.** The image defaults `structures_path` to
+   `/work/config/structures` so job YAML stays portable between laptop and
+   container without per-environment edits.
+2. **Threads + memory → auto-size from the container; dev tunes by sizing the
+   container.** The container adapts to whatever CPU/memory limits it's given:
+   - **threads** default to the cgroup-visible CPU count
+     (`Runtime.availableProcessors()` is container-aware in Java 21 — reads the
+     CFS quota), so no `--threads` flag is needed in normal use;
+   - **heap** scales via `-XX:MaxRAMPercentage` against the cgroup memory limit.
+
+   The tested developer does **not** pass tuning flags — they just **size the
+   container** (give it more cores/RAM) when they want more speed/throughput, and
+   the app uses what's there. `--threads` remains available as a manual override.
+   *(Revisit only if/when we build multi-job orchestration — then the
+   orchestrator owns sizing.)*
+3. **JDBC → vendor-neutral base for the MVP.** Base image bundles **no** driver;
+   DB jobs mount the driver into `/work/extras`. Flavored convenience tags
+   (`:pg`, …) are explicitly out of MVP scope (possible later, see Phase 2).
+4. **User-facing doc → YES to all.** Ship an ops guide at `docs/CONTAINER.md`
+   and link it from both `README.md` and `benchmarks/README.md`.
+5. **Distribution → both.** Primary quick path: **publish images to GHCR** so
+   people just `docker pull` and run (testing/eval phase). A second,
+   optimized build stage (smaller/distroless, possibly native) comes *if ever* —
+   not required for MVP. Local `docker build` stays supported throughout.
+6. **Primary story → use case A (seed → test → destroy).** The core value of
+   this repo in CI is: **spin up the DB/Kafka, generate the _same_ deterministic
+   data every time, run tests against it, tear it down** — which also cuts DB
+   cost (ephemeral, no standing fixtures). Use case B (fixture artifacts) is a
+   **side consequence** and may be skipped entirely; a common variant of A is the
+   CI spinning up an **endpoint** and SeedStream pushing data to it instead of a
+   database. Design and docs lead with A.
+
+## Future enhancements (out of scope here — parked)
+
+- **Record-the-seed primitive.** Idea raised 2026-06-15: a new primitive field
+  type `seed` that *emits* the seed that produced the record (and a companion for
+  the RNG state) so each generated record self-documents exactly what produced
+  it — full reproducibility down to the row. This is a generator/type-system
+  feature, tracked separately from containerization; noted here only so it isn't
+  lost. (Supersedes the earlier "echo the resolved seed to logs" half-measure.)
